@@ -78,6 +78,8 @@ mounts, concurrency, and stale mounts.
 
 Look up the [command line](docs/src/cli.md), the [Python API](docs/src/api.md), or
 [mount behavior](docs/src/mounts.md) such as attributes and error codes.
+[Mount a native Rust data view](docs/src/native-data-views.md) covers table rendering and staged sink writes.
+
 [How one mount reaches Rust and Python backends](docs/src/explanation.md) covers the
 design and its costs.
 
