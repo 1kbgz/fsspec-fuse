@@ -94,6 +94,16 @@ jobs:
         run: make coverage
         if: matrix.target == 'native'
 
+      - name: Test native data views
+        run: |
+          cargo clippy --manifest-path integration/native-data-view/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path integration/native-data-view/Cargo.toml
+        if: matrix.target == 'native'
+
+      - name: Test mounted native data views
+        run: cargo test --manifest-path integration/native-data-view/Cargo.toml --test mount -- --ignored
+        if: matrix.name == 'ubuntu-24.04'
+
       - name: Build and test Pyodide wheel
         run: make test-pyodide
         if: matrix.target == 'pyodide'

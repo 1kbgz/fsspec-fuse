@@ -326,9 +326,9 @@ dependencies = [
 
 [[package]]
 name = "fsspec_rs"
-version = "0.3.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1255e82fe05d791d8c402fbc4e75a25697ff389076e2166720a24c426d81825c"
+checksum = "3a233bc2258b9c327c09a28b7a512729b26422fcaf4477356400f6250dc06af7"
 dependencies = [
  "async-trait",
  "bytes",
@@ -342,9 +342,9 @@ dependencies = [
 
 [[package]]
 name = "fsspec_rs_bridge"
-version = "0.3.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "054b7a5f56ad272aaceb7a2cfcef4460da01e806d2402afa2b7271c7593cbfea"
+checksum = "55b15544d45e5ef23116e412ad84ffa846749526d0c27f3ad889d1f1f3e4388a"
 dependencies = [
  "fsspec_rs",
  "pyo3",
@@ -352,9 +352,9 @@ dependencies = [
 
 [[package]]
 name = "fsspec_sys"
-version = "0.3.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e9debcbe6f2fc00a037ffccabecdc8b0af9a306c3ad4ac8889768735a00bf8a"
+checksum = "c4bd81f9634ca412159eb53b76b842b91fd84ad4e70e1407208001304def0c6e"
 dependencies = [
  "fsspec_rs",
 ]

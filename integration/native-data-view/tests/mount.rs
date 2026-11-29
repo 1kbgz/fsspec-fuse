@@ -1,0 +1,192 @@
+//! Exercise the native Arrow/source/sink/FUSE route without a Python interpreter.
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow::{
+    array::{ArrayRef, Int64Array, RecordBatch},
+    datatypes::SchemaRef,
+};
+use fsspec_data::{
+    manifest::{ManifestReader, ReadLimits, Selection},
+    sink::{SinkOptions, WriteMode},
+    CancellationToken, DataSink, DataSource, DataViewFileSystem, DecodedStream, Facet,
+    ManifestTableSink, Node, Result, SinkBinding, SinkDataSource, StreamOptions, TableWriteOptions,
+    ViewOptions,
+};
+use fsspec_fuse::FsspecFuse;
+use fsspec_rs::{FsError, MemoryFs};
+use fuser::{Errno, INodeNo};
+
+struct Tables {
+    fs: Arc<MemoryFs>,
+}
+impl Tables {
+    fn snapshot(&self) -> Arc<fsspec_data::manifest::Snapshot> {
+        Arc::new(
+            ManifestReader::new(self.fs.clone(), "orders", ReadLimits::default())
+                .unwrap()
+                .read(Selection::Latest)
+                .unwrap(),
+        )
+    }
+    fn values(&self) -> Vec<i64> {
+        self.scan("orders", StreamOptions::default(), CancellationToken::new())
+            .unwrap()
+            .flat_map(|b| {
+                b.unwrap()
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+}
+impl DataSource for Tables {
+    fn describe(&self, path: &str) -> Result<Node> {
+        match path.trim_matches('/') {
+            "" => Ok(Node::new("", [Facet::Children])),
+            "orders" => Ok(Node::new("orders", [Facet::Table])),
+            _ => Err(FsError::NotFound(path.into()).into()),
+        }
+    }
+    fn children(&self, _: &str) -> Result<Vec<Node>> {
+        Ok(vec![self.describe("orders")?])
+    }
+    fn schema(&self, _: &str) -> Result<SchemaRef> {
+        Ok(Arc::new(self.snapshot().manifest().schema.clone()))
+    }
+    fn scan(
+        &self,
+        _: &str,
+        options: StreamOptions,
+        cancel: CancellationToken,
+    ) -> Result<DecodedStream> {
+        self.snapshot().scan(Default::default(), options, cancel)
+    }
+}
+fn mount() -> (Arc<Tables>, FsspecFuse) {
+    let fs = Arc::new(MemoryFs::new());
+    let sink = ManifestTableSink::new(fs.clone(), "orders");
+    let batch =
+        RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef)])
+            .unwrap();
+    let mut writer = sink
+        .open_writer(batch.schema(), WriteMode::Create, SinkOptions::default())
+        .unwrap();
+    writer.write_batch(0, "seed", &batch).unwrap();
+    writer.commit().unwrap();
+    let source = Arc::new(Tables { fs });
+    let writable = Arc::new(SinkDataSource::new(
+        source.clone(),
+        BTreeMap::from([(
+            "orders".into(),
+            SinkBinding::new(sink, [WriteMode::Append, WriteMode::Replace]).unwrap(),
+        )]),
+    ));
+    let options = ViewOptions {
+        mapping: BTreeMap::from([("table".into(), vec!["csv".into(), "parquet".into()])]),
+        ..Default::default()
+    };
+    let view = DataViewFileSystem::writable(
+        writable,
+        "",
+        options,
+        SinkOptions::default(),
+        TableWriteOptions {
+            spool_max_size: 1,
+            max_input_bytes: 32,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    (
+        source,
+        FsspecFuse::new(Arc::new(view), "")
+            .native_writes(true)
+            .read_only(false),
+    )
+}
+#[test]
+fn native_mount_reads_replaces_and_appends_table_records() {
+    let (source, mount) = mount();
+    let ino = mount.lookup_entry(INodeNo::ROOT, "orders.csv").unwrap().ino;
+    let read = mount.open_file(ino).unwrap();
+    assert_eq!(mount.read_at(read, 0, 100).unwrap(), b"id\n1\n2\n");
+    mount.close_file(read).unwrap();
+    let write = mount.open_for_write(ino, true).unwrap();
+    mount.write_at(write, 0, b"id\n3\n").unwrap();
+    assert_eq!(source.values(), [1, 2]);
+    mount.sync_file(write).unwrap();
+    mount.sync_file(write).unwrap();
+    mount.close_file(write).unwrap();
+    assert_eq!(source.values(), [3]);
+    let size = mount.attributes(ino).unwrap().size;
+    let append = mount.open_for_append(ino).unwrap();
+    mount.write_at(append, size, b"id\n4\n").unwrap();
+    mount.close_file(append).unwrap();
+    assert_eq!(source.values(), [3, 4]);
+}
+#[test]
+fn native_mount_aborts_bad_offsets_bad_data_and_large_uploads() {
+    let (source, mount) = mount();
+    let ino = mount.lookup_entry(INodeNo::ROOT, "orders.csv").unwrap().ino;
+    let write = mount.open_for_write(ino, true).unwrap();
+    mount.write_at(write, 0, b"id\n3\n").unwrap();
+    assert_eq!(mount.write_at(write, 0, b"id\n4\n"), Err(Errno::EINVAL));
+    assert!(mount.sync_file(write).is_err());
+    assert!(mount.close_file(write).is_err());
+    let write = mount.open_for_write(ino, true).unwrap();
+    mount.write_at(write, 0, b"wrong\n5\n").unwrap();
+    assert!(mount.sync_file(write).is_err());
+    assert!(mount.sync_file(write).is_err());
+    assert!(mount.close_file(write).is_err());
+    let write = mount.open_for_write(ino, true).unwrap();
+    assert!(mount.write_at(write, 0, &[b'a'; 33]).is_err());
+    assert!(mount.close_file(write).is_err());
+    assert_eq!(source.values(), [1, 2]);
+    assert_eq!(mount.open_for_write(ino, false), Err(Errno::EOPNOTSUPP));
+    assert_eq!(mount.truncate(ino, None, 0), Err(Errno::EOPNOTSUPP));
+    assert!(mount.create_file(INodeNo::ROOT, "new.csv").is_err());
+}
+#[test]
+fn dropping_mount_aborts_unpublished_handles() {
+    let (source, mount) = mount();
+    let ino = mount.lookup_entry(INodeNo::ROOT, "orders.csv").unwrap().ino;
+    let write = mount.open_for_write(ino, true).unwrap();
+    mount.write_at(write, 0, b"id\n3\n").unwrap();
+    drop(mount);
+    assert_eq!(source.values(), [1, 2]);
+}
+
+#[test]
+#[ignore = "requires a working FUSE mount device"]
+fn mounted_native_table_accepts_filesystem_writes() {
+    use std::io::Write;
+    let (source, mount) = mount();
+    let dir = tempfile::tempdir().unwrap();
+    let config = fsspec_fuse::config("native-data-view-test", 1, false);
+    let session = fsspec_fuse::spawn(mount, dir.path(), &config).unwrap();
+    let path = dir.path().join("orders.csv");
+    assert_eq!(std::fs::read(&path).unwrap(), b"id\n1\n2\n");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(b"id\n3\n").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(source.values(), [3]);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(b"id\n4\n").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(source.values(), [3, 4]);
+    drop(session);
+}
