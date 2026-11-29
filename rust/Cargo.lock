@@ -332,9 +332,9 @@ dependencies = [
 
 [[package]]
 name = "fsspec_rs"
-version = "0.3.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1255e82fe05d791d8c402fbc4e75a25697ff389076e2166720a24c426d81825c"
+checksum = "3a233bc2258b9c327c09a28b7a512729b26422fcaf4477356400f6250dc06af7"
 dependencies = [
  "async-trait",
  "bytes",

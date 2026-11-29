@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fsspec_rs::{FileInfo, FsError, FsFile, OpenMode, SharedFileSystem};
+use fsspec_rs::{FileInfo, FsError, FsFile, OpenMode, OpenOptions, SharedFileSystem};
 pub use fuser::BackgroundSession;
 use fuser::{
     BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-    Generation, INodeNo, LockOwner, MountOption, OpenAccMode, OpenFlags, RenameFlags, ReplyAttr,
-    ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
-    ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
+    Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, OpenAccMode, OpenFlags,
+    RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
+    ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
 };
 
 /// How long the kernel may cache attributes and lookups before asking again.
@@ -36,11 +36,22 @@ struct WriteBuffer {
     dirty: bool,
 }
 
+struct NativeWrite {
+    path: String,
+    file: Box<dyn FsFile>,
+    base_offset: u64,
+    append: bool,
+    position: u64,
+    committed: bool,
+    failure: Option<Errno>,
+}
+
 /// An open file. Reads lock the file so seeks and reads stay paired.
 #[derive(Clone)]
 enum OpenFile {
     Read(Arc<Mutex<Box<dyn FsFile>>>),
     Write(Arc<Mutex<WriteBuffer>>),
+    Native(Arc<Mutex<NativeWrite>>),
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -187,6 +198,7 @@ pub struct FsspecFuse {
     local_dirs: Mutex<HashSet<String>>,
     next_handle: AtomicU64,
     source_url: Option<String>,
+    native_writes: bool,
 }
 
 impl FsspecFuse {
@@ -205,6 +217,7 @@ impl FsspecFuse {
             local_dirs: Mutex::new(HashSet::new()),
             next_handle: AtomicU64::new(1),
             source_url: None,
+            native_writes: false,
         }
     }
 
@@ -232,6 +245,51 @@ impl FsspecFuse {
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
+    }
+
+    /// Send sequential uploads through one native FsFile, without FUSE's whole-file
+    /// buffer. Each handle publishes once on sync/close; failed commits are not retried.
+    /// Use this with transactional data views, and write one complete encoded file.
+    pub fn native_writes(mut self, enabled: bool) -> Self {
+        self.native_writes = enabled;
+        self
+    }
+
+    fn open_native(&self, path: String, mode: OpenMode, base_offset: u64) -> Result<u64, Errno> {
+        let append = mode == OpenMode::Append;
+        let file = self
+            .fs
+            .open(
+                &path,
+                mode,
+                Some(OpenOptions {
+                    autocommit: false,
+                    ..Default::default()
+                }),
+            )
+            .map_err(|e| errno(&e))?;
+        Ok(
+            self.add_handle(OpenFile::Native(Arc::new(Mutex::new(NativeWrite {
+                path,
+                file,
+                base_offset,
+                append,
+                position: 0,
+                committed: false,
+                failure: None,
+            })))),
+        )
+    }
+
+    /// Append the rows of a complete encoded file. Kernel offsets start at the
+    /// existing representation's length; the native writer receives a new upload.
+    pub fn open_for_append(&self, ino: INodeNo) -> Result<u64, Errno> {
+        if !self.native_writes {
+            return self.open_for_write(ino, false);
+        }
+        let path = self.path(ino)?;
+        let size = self.fs.info(&path).map_err(|e| errno(&e))?.size;
+        self.open_native(path, OpenMode::Append, size)
     }
 
     fn path(&self, ino: INodeNo) -> Result<String, Errno> {
@@ -263,6 +321,15 @@ impl FsspecFuse {
     /// The filesystem's view of `path`, with the size of an open write buffer and with
     /// directories created through the mount.
     fn info(&self, path: &str) -> Result<FileInfo, Errno> {
+        let files: Vec<_> = lock(&self.files).values().cloned().collect();
+        for file in files {
+            if let OpenFile::Native(file) = file {
+                let file = lock(&file);
+                if file.path == path && !file.committed && file.failure.is_none() {
+                    return Ok(FileInfo::file(path, file.base_offset + file.position));
+                }
+            }
+        }
         match self.fs.info(path) {
             Ok(mut info) => {
                 if let Some(buffer) = self.buffers(path).first() {
@@ -391,6 +458,12 @@ impl FsspecFuse {
     /// into memory unless `truncate` is set.
     pub fn open_for_write(&self, ino: INodeNo, truncate: bool) -> Result<u64, Errno> {
         let path = self.path(ino)?;
+        if self.native_writes {
+            if !truncate {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            return self.open_native(path, OpenMode::Write, 0);
+        }
         let data = if truncate {
             Vec::new()
         } else {
@@ -408,6 +481,11 @@ impl FsspecFuse {
     /// Creates the empty file `name` in directory `parent` and opens it for writing.
     pub fn create_file(&self, parent: INodeNo, name: &str) -> Result<(FileAttr, u64), Errno> {
         let path = child(&self.path(parent)?, name);
+        if self.native_writes {
+            let handle = self.open_native(path.clone(), OpenMode::Exclusive, 0)?;
+            let ino = lock(&self.inodes).ino(&path);
+            return Ok((self.attr(ino, &FileInfo::file(path, 0)), handle));
+        }
         self.fs.pipe_file(&path, b"").map_err(|e| errno(&e))?;
         let ino = lock(&self.inodes).ino(&path);
         let attr = self.attr(ino, &FileInfo::file(path.clone(), 0));
@@ -422,6 +500,7 @@ impl FsspecFuse {
     /// Up to `size` bytes of the open file `handle`, starting at `offset`.
     pub fn read_at(&self, handle: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
         match self.handle(handle)? {
+            OpenFile::Native(_) => Err(Errno::EBADF),
             OpenFile::Read(file) => {
                 let mut file = lock(&file);
                 file.seek(SeekFrom::Start(offset)).map_err(Errno::from)?;
@@ -444,7 +523,42 @@ impl FsspecFuse {
     /// Writes `data` at `offset` into the file open for writing as `handle`, filling any
     /// gap past the end with zeros.
     pub fn write_at(&self, handle: u64, offset: u64, data: &[u8]) -> Result<u32, Errno> {
-        let OpenFile::Write(buffer) = self.handle(handle)? else {
+        let file = self.handle(handle)?;
+        if let OpenFile::Native(file) = file {
+            let mut file = lock(&file);
+            if let Some(error) = file.failure {
+                return Err(error);
+            }
+            if file.committed {
+                return Err(Errno::EBADF);
+            }
+            let result = (|| {
+                // Appending records can change rendered length by less than the upload
+                // size (e.g. a CSV header is not another row). The first kernel offset
+                // may therefore use a cached length from the previous upload.
+                if file.append && file.position == 0 {
+                    file.base_offset = offset;
+                }
+                if offset != file.base_offset + file.position {
+                    return Err(Errno::EINVAL);
+                }
+                let size = u32::try_from(data.len()).map_err(|_| Errno::EFBIG)?;
+                let position = file
+                    .position
+                    .checked_add(data.len() as u64)
+                    .ok_or(Errno::EFBIG)?;
+                file.base_offset.checked_add(position).ok_or(Errno::EFBIG)?;
+                file.file.write_all(data).map_err(Errno::from)?;
+                file.position = position;
+                Ok(size)
+            })();
+            if let Err(error) = result {
+                file.failure = Some(error);
+                let _ = file.file.discard();
+            }
+            return result;
+        }
+        let OpenFile::Write(buffer) = file else {
             return Err(Errno::EBADF);
         };
         let mut buffer = lock(&buffer);
@@ -459,6 +573,32 @@ impl FsspecFuse {
     }
 
     fn commit(&self, file: &OpenFile) -> Result<(), Errno> {
+        if let OpenFile::Native(file) = file {
+            let mut file = lock(file);
+            if let Some(error) = file.failure {
+                return Err(error);
+            }
+            if file.committed {
+                return Ok(());
+            }
+            if let Err(error) = file.file.flush() {
+                let error = Errno::from(error);
+                file.failure = Some(error);
+                let _ = file.file.discard();
+                return Err(error);
+            }
+            match file.file.commit() {
+                Ok(()) => {
+                    file.committed = true;
+                    return Ok(());
+                }
+                Err(error) => {
+                    let error = errno(&error);
+                    file.failure = Some(error);
+                    return Err(error);
+                }
+            }
+        }
         let OpenFile::Write(buffer) = file else {
             return Ok(());
         };
@@ -488,6 +628,11 @@ impl FsspecFuse {
     /// Sets the size of `ino` to `size`, through the open write handle `handle` when
     /// there is one.
     pub fn truncate(&self, ino: INodeNo, handle: Option<u64>, size: u64) -> Result<(), Errno> {
+        if self.native_writes {
+            // Atomic O_TRUNC is handled when opening the transactional writer.
+            // Standalone truncate cannot publish an incomplete encoded table.
+            return Err(Errno::EOPNOTSUPP);
+        }
         if let Some(OpenFile::Write(buffer)) = handle.map(|h| self.handle(h)).transpose()? {
             let mut buffer = lock(&buffer);
             buffer.data.resize(size as usize, 0);
@@ -573,6 +718,16 @@ impl FsspecFuse {
         if from == to {
             return Ok(());
         }
+        for file in lock(&self.files).values() {
+            if let OpenFile::Native(file) = file {
+                let file = lock(file);
+                if renamed(&file.path, &from, &to).is_some()
+                    || renamed(&file.path, &to, &from).is_some()
+                {
+                    return Err(Errno::EBUSY);
+                }
+            }
+        }
         let source = self.info(&from)?;
         match self.info(&to) {
             Ok(_) if no_replace => return Err(Errno::EEXIST),
@@ -645,6 +800,19 @@ fn name(name: &OsStr) -> Result<&str, Errno> {
 }
 
 impl Filesystem for FsspecFuse {
+    fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        if self.native_writes && !self.read_only {
+            config
+                .add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "native staged writes require atomic O_TRUNC",
+                    )
+                })?;
+        }
+        Ok(())
+    }
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         match self::name(name).and_then(|name| self.lookup_entry(parent, name)) {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
@@ -802,11 +970,25 @@ impl Filesystem for FsspecFuse {
             self.open_file(ino)
         } else if self.read_only {
             Err(Errno::EROFS)
+        } else if self.native_writes && flags.acc_mode() == OpenAccMode::O_RDWR {
+            Err(Errno::EOPNOTSUPP)
+        } else if self.native_writes
+            && flags.0 & libc::O_APPEND != 0
+            && flags.0 & libc::O_TRUNC == 0
+        {
+            self.open_for_append(ino)
         } else {
             self.open_for_write(ino, flags.0 & libc::O_TRUNC != 0)
         };
         match result {
-            Ok(handle) => reply.opened(FileHandle(handle), FopenFlags::empty()),
+            Ok(handle) => reply.opened(
+                FileHandle(handle),
+                if self.native_writes {
+                    FopenFlags::FOPEN_DIRECT_IO
+                } else {
+                    FopenFlags::empty()
+                },
+            ),
             Err(error) => reply.error(error),
         }
     }
@@ -830,7 +1012,11 @@ impl Filesystem for FsspecFuse {
                 &attr,
                 Generation(0),
                 FileHandle(handle),
-                FopenFlags::empty(),
+                if self.native_writes {
+                    FopenFlags::FOPEN_DIRECT_IO
+                } else {
+                    FopenFlags::empty()
+                },
             ),
             Err(error) => reply.error(error),
         }

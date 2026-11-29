@@ -393,3 +393,112 @@ fn urls_of_inodes_follow_the_mount_root() {
     );
     assert_eq!(fuse.url(b).unwrap().unwrap(), "s3://bucket/data/sub/b.txt");
 }
+
+#[test]
+fn native_commit_failure_is_returned_without_reopening_or_retrying() {
+    use std::io::{self, Read, Seek, SeekFrom, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct FailingCommit {
+        file: Box<dyn FsFile>,
+        commits: Arc<AtomicUsize>,
+    }
+    impl Read for FailingCommit {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            self.file.read(b)
+        }
+    }
+    impl Write for FailingCommit {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.file.write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+    impl Seek for FailingCommit {
+        fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
+            self.file.seek(p)
+        }
+    }
+    impl FsFile for FailingCommit {
+        fn info(&self) -> FsResult<FileInfo> {
+            self.file.info()
+        }
+        fn size(&self) -> FsResult<Option<u64>> {
+            self.file.size()
+        }
+        fn commit(&mut self) -> FsResult<()> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            self.file.commit()?;
+            Err(FsError::Other("lost publication acknowledgement".into()))
+        }
+    }
+    struct Faulty {
+        fs: MemoryFs,
+        commits: Arc<AtomicUsize>,
+        opens: Arc<AtomicUsize>,
+    }
+    impl FileSystem for Faulty {
+        fn protocol(&self) -> &[&str] {
+            &["faulty"]
+        }
+        fn ls(&self, p: &str, d: bool) -> FsResult<Vec<FileInfo>> {
+            self.fs.ls(p, d)
+        }
+        fn info(&self, p: &str) -> FsResult<FileInfo> {
+            self.fs.info(p)
+        }
+        fn rm_file(&self, p: &str) -> FsResult<()> {
+            self.fs.rm_file(p)
+        }
+        fn cp_file(&self, s: &str, d: &str) -> FsResult<()> {
+            self.fs.cp_file(s, d)
+        }
+        fn mkdir(&self, p: &str, parents: bool) -> FsResult<()> {
+            self.fs.mkdir(p, parents)
+        }
+        fn rmdir(&self, p: &str) -> FsResult<()> {
+            self.fs.rmdir(p)
+        }
+        fn open(&self, p: &str, m: OpenMode, o: Option<OpenOptions>) -> FsResult<Box<dyn FsFile>> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FailingCommit {
+                file: self.fs.open(p, m, o)?,
+                commits: self.commits.clone(),
+            }))
+        }
+    }
+    let commits = Arc::new(AtomicUsize::new(0));
+    let opens = Arc::new(AtomicUsize::new(0));
+    let fs = MemoryFs::new();
+    fs.pipe_file("table.csv", b"id\n1\n").unwrap();
+    let mount = FsspecFuse::new(
+        Arc::new(Faulty {
+            fs,
+            commits: commits.clone(),
+            opens: opens.clone(),
+        }),
+        "",
+    )
+    .native_writes(true)
+    .read_only(false);
+    let ino = mount.lookup_entry(INodeNo::ROOT, "table.csv").unwrap().ino;
+    let handle = mount.open_for_write(ino, true).unwrap();
+    mount.write_at(handle, 0, b"id\n2\n").unwrap();
+    assert_eq!(
+        mount.rename_entry(
+            INodeNo::ROOT,
+            "table.csv",
+            INodeNo::ROOT,
+            "other.csv",
+            false
+        ),
+        Err(Errno::EBUSY)
+    );
+    assert_eq!(mount.sync_file(handle), Err(Errno::EIO));
+    assert_eq!(mount.sync_file(handle), Err(Errno::EIO));
+    assert_eq!(mount.write_at(handle, 5, b"3\n"), Err(Errno::EIO));
+    assert_eq!(mount.close_file(handle), Err(Errno::EIO));
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    assert_eq!(commits.load(Ordering::SeqCst), 1);
+}
