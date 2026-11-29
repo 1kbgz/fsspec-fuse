@@ -40,6 +40,7 @@ struct NativeWrite {
     path: String,
     file: Box<dyn FsFile>,
     base_offset: u64,
+    append: bool,
     position: u64,
     committed: bool,
     failure: Option<Errno>,
@@ -255,6 +256,7 @@ impl FsspecFuse {
     }
 
     fn open_native(&self, path: String, mode: OpenMode, base_offset: u64) -> Result<u64, Errno> {
+        let append = mode == OpenMode::Append;
         let file = self
             .fs
             .open(
@@ -271,6 +273,7 @@ impl FsspecFuse {
                 path,
                 file,
                 base_offset,
+                append,
                 position: 0,
                 committed: false,
                 failure: None,
@@ -530,6 +533,12 @@ impl FsspecFuse {
                 return Err(Errno::EBADF);
             }
             let result = (|| {
+                // Appending records can change rendered length by less than the upload
+                // size (e.g. a CSV header is not another row). The first kernel offset
+                // may therefore use a cached length from the previous upload.
+                if file.append && file.position == 0 {
+                    file.base_offset = offset;
+                }
                 if offset != file.base_offset + file.position {
                     return Err(Errno::EINVAL);
                 }

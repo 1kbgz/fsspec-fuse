@@ -128,6 +128,10 @@ fn native_mount_reads_replaces_and_appends_table_records() {
     mount.write_at(append, size, b"id\n4\n").unwrap();
     mount.close_file(append).unwrap();
     assert_eq!(source.values(), [3, 4]);
+    let append = mount.open_for_append(ino).unwrap();
+    mount.write_at(append, size + 5, b"id\n5\n").unwrap();
+    mount.close_file(append).unwrap();
+    assert_eq!(source.values(), [3, 4, 5]);
 }
 #[test]
 fn native_mount_aborts_bad_offsets_bad_data_and_large_uploads() {
@@ -188,5 +192,13 @@ fn mounted_native_table_accepts_filesystem_writes() {
     file.sync_all().unwrap();
     drop(file);
     assert_eq!(source.values(), [3, 4]);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(b"id\n5\n").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(source.values(), [3, 4, 5]);
     drop(session);
 }
