@@ -7,7 +7,8 @@ publish = false
 [dependencies]
 fsspec_fuse = { path = "../../rust" }
 fsspec_rs = "0.4.1"
-fsspec_data = { git = "https://github.com/1kbgz/fsspec-data", rev = "b0f6109ba36b415042ceec944d79721f77a8c1b3" }
+fsspec_data = { git = "https://github.com/1kbgz/fsspec-data", rev = "ec63677a48003d5f1efabda59cd89c57d61d067f" }
 arrow = "60.1.0"
 fuser = "0.18"
 tempfile = "3"
+serde_json = "1"
