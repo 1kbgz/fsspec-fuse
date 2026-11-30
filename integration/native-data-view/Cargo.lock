@@ -745,7 +745,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 [[package]]
 name = "fsspec_data"
 version = "0.10.0"
-source = "git+https://github.com/1kbgz/fsspec-data?rev=ec63677a48003d5f1efabda59cd89c57d61d067f#ec63677a48003d5f1efabda59cd89c57d61d067f"
+source = "git+https://github.com/1kbgz/fsspec-data?rev=a67e0d684ae160255daf8c80f6feb7ac0ba908d5#a67e0d684ae160255daf8c80f6feb7ac0ba908d5"
 dependencies = [
  "arrow",
  "arrow-avro",

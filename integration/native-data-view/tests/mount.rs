@@ -237,3 +237,77 @@ fn mounted_native_table_accepts_filesystem_writes() {
     assert_eq!(source.values(), [3, 4, 5]);
     drop(session);
 }
+
+struct ExternalArrowCodec;
+impl fsspec_data::Codec for ExternalArrowCodec {
+    fn format(&self) -> fsspec_data::DataFormat {
+        fsspec_data::DataFormat::new("external-arrow").unwrap()
+    }
+    fn capabilities(&self) -> fsspec_data::CodecCapabilities {
+        fsspec_data::ArrowIpcCodec.capabilities()
+    }
+    fn start_owned_writer(
+        &self,
+        schema: SchemaRef,
+        output: Box<dyn std::io::Write + Send>,
+    ) -> Result<Box<dyn fsspec_data::CodecWriter>> {
+        fsspec_data::ArrowIpcCodec.start_owned_writer(schema, output)
+    }
+    fn decode_stream(
+        &self,
+        data: Vec<u8>,
+        schema: Option<SchemaRef>,
+        options: StreamOptions,
+        cancel: CancellationToken,
+    ) -> Result<DecodedStream> {
+        fsspec_data::ArrowIpcCodec.decode_stream(data, schema, options, cancel)
+    }
+}
+fn custom_codec_mount() -> (FsspecFuse, Vec<u8>) {
+    use fsspec_data::{register_codec, Codec};
+    use fsspec_rs::FileSystem;
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| register_codec(ExternalArrowCodec, false).unwrap());
+    let fs = Arc::new(MemoryFs::new());
+    let batch =
+        RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![4, 8])) as ArrayRef)])
+            .unwrap();
+    let encoded = fsspec_data::ArrowIpcCodec
+        .encode(batch.schema(), &[batch])
+        .unwrap();
+    fs.pipe_file("rows.arrow", &encoded).unwrap();
+    let source = Arc::new(fsspec_data::FileDataSource::new(fs));
+    let options = ViewOptions {
+        mapping: BTreeMap::from([("table".into(), vec!["external-arrow".into()])]),
+        ..Default::default()
+    };
+    let view = DataViewFileSystem::new(source, "", options).unwrap();
+    (FsspecFuse::new(Arc::new(view), ""), encoded)
+}
+#[test]
+fn registered_codec_renders_through_fuse() {
+    let (mount, expected) = custom_codec_mount();
+    let ino = mount
+        .lookup_entry(INodeNo::ROOT, "rows.external-arrow")
+        .unwrap()
+        .ino;
+    let file = mount.open_file(ino).unwrap();
+    assert_eq!(
+        mount.read_at(file, 0, expected.len() as u32).unwrap(),
+        expected
+    );
+    mount.close_file(file).unwrap();
+}
+#[test]
+#[ignore = "requires a working FUSE mount device"]
+fn mounted_registered_codec_renders_file() {
+    let (mount, expected) = custom_codec_mount();
+    let dir = tempfile::tempdir().unwrap();
+    let config = fsspec_fuse::config("custom-codec-test", 1, true);
+    let session = fsspec_fuse::spawn(mount, dir.path(), &config).unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("rows.external-arrow")).unwrap(),
+        expected
+    );
+    drop(session);
+}
