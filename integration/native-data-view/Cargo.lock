@@ -103,6 +103,7 @@ dependencies = [
  "chrono",
  "half",
  "hashbrown",
+ "libc",
  "num-complex",
  "num-integer",
  "num-traits",
@@ -274,6 +275,7 @@ version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e7574c4175cc731e0d26a8384bc25d455c5e220250988a772c1af843592444b"
 dependencies = [
+ "bitflags",
  "serde",
  "serde_core",
 ]
@@ -743,7 +745,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 [[package]]
 name = "fsspec_data"
 version = "0.10.0"
-source = "git+https://github.com/1kbgz/fsspec-data?rev=b0f6109ba36b415042ceec944d79721f77a8c1b3#b0f6109ba36b415042ceec944d79721f77a8c1b3"
+source = "git+https://github.com/1kbgz/fsspec-data?rev=ec63677a48003d5f1efabda59cd89c57d61d067f#ec63677a48003d5f1efabda59cd89c57d61d067f"
 dependencies = [
  "arrow",
  "arrow-avro",
@@ -785,6 +787,7 @@ dependencies = [
  "fsspec_fuse",
  "fsspec_rs",
  "fuser",
+ "serde_json",
  "tempfile",
 ]
 

@@ -9,12 +9,12 @@ use arrow::{
 use fsspec_data::{
     manifest::{ManifestReader, ReadLimits, Selection},
     sink::{SinkOptions, WriteMode},
-    CancellationToken, DataSink, DataSource, DataViewFileSystem, DecodedStream, Facet,
-    ManifestTableSink, Node, Result, SinkBinding, SinkDataSource, StreamOptions, TableWriteOptions,
-    ViewOptions,
+    CancellationToken, DataSink, DataSinkRegistry, DataSource, DataSourceRegistry,
+    DataViewFileSystem, DecodedStream, Facet, ManifestTableSink, Node, RegisteredSink, Result,
+    SinkBinding, SinkDataSource, StreamOptions, TableWriteOptions, ViewOptions,
 };
 use fsspec_fuse::FsspecFuse;
-use fsspec_rs::{FsError, MemoryFs};
+use fsspec_rs::{ErrorKind, FsError, FsOptions, MemoryFs, OperationError};
 use fuser::{Errno, INodeNo};
 
 struct Tables {
@@ -79,10 +79,45 @@ fn mount() -> (Arc<Tables>, FsspecFuse) {
     writer.write_batch(0, "seed", &batch).unwrap();
     writer.commit().unwrap();
     let source = Arc::new(Tables { fs });
+    let sources = DataSourceRegistry::new();
+    let configured_source = source.clone();
+    sources
+        .register(
+            "tables",
+            move |_: &str, _: &FsOptions| {
+                Ok((
+                    configured_source.clone() as Arc<dyn DataSource>,
+                    "orders".into(),
+                ))
+            },
+            false,
+        )
+        .unwrap();
+    let sinks = DataSinkRegistry::new();
+    let configured_sink = RegisteredSink::new(sink, |options| {
+        if options != serde_json::json!({}) {
+            return Err(OperationError::Detailed {
+                kind: ErrorKind::Invalid,
+                message: "unexpected writer options".into(),
+                retry_safe: false,
+            });
+        }
+        Ok(SinkOptions::default())
+    });
+    sinks
+        .register(
+            "tables",
+            move |_: &str, _: &FsOptions| Ok(configured_sink.clone()),
+            false,
+        )
+        .unwrap();
+    let url = "tables://orders";
+    let (registered_source, path) = sources.open(url, &FsOptions::new()).unwrap();
+    let sink = sinks.open(url, &FsOptions::new()).unwrap();
     let writable = Arc::new(SinkDataSource::new(
-        source.clone(),
+        registered_source,
         BTreeMap::from([(
-            "orders".into(),
+            path,
             SinkBinding::new(sink, [WriteMode::Append, WriteMode::Replace]).unwrap(),
         )]),
     ));
@@ -94,7 +129,7 @@ fn mount() -> (Arc<Tables>, FsspecFuse) {
         writable,
         "",
         options,
-        SinkOptions::default(),
+        serde_json::json!({}),
         TableWriteOptions {
             spool_max_size: 1,
             max_input_bytes: 32,
