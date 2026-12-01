@@ -9,6 +9,6 @@ fsspec_fuse = { path = "../../rust" }
 fsspec_rs = "0.4.1"
 fsspec_data = "0.11.0"
 arrow = "60.1.0"
-fuser = "0.18"
+fuser = "0.19"
 tempfile = "3"
 serde_json = "1"

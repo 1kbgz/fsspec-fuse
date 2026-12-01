@@ -15,7 +15,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 fsspec_rs = "0.4.1"
-fuser = "0.18"
+fuser = "0.19"
 libc = "0.2"
 
 [dev-dependencies]
