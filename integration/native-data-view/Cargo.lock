@@ -744,8 +744,9 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fsspec_data"
-version = "0.10.0"
-source = "git+https://github.com/1kbgz/fsspec-data?rev=a67e0d684ae160255daf8c80f6feb7ac0ba908d5#a67e0d684ae160255daf8c80f6feb7ac0ba908d5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5507c7ff3e0b4fae72f0c74bd5f8d8daf9e1f6f78166ed9915204da60d07e66"
 dependencies = [
  "arrow",
  "arrow-avro",
