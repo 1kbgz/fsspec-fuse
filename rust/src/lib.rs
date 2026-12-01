@@ -28,6 +28,11 @@ impl BackgroundSession {
         self.finished.load(Ordering::Acquire)
     }
 
+    /// Send notifications to the kernel for this mount.
+    pub fn notifier(&self) -> fuser::Notifier {
+        self.session.notifier()
+    }
+
     /// Wait for session shutdown without unmounting.
     pub fn join(self) -> io::Result<()> {
         self.session.join()
