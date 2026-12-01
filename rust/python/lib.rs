@@ -21,6 +21,18 @@ struct RustMount {
     session: Mutex<Option<::fsspec_fuse::BackgroundSession>>,
 }
 
+impl Drop for RustMount {
+    fn drop(&mut self) {
+        let mut session = self
+            .session
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        // fuser waits on drop; Python-backed requests must be able to acquire the GIL.
+        Python::try_attach(|py| py.detach(|| drop(session.take())));
+    }
+}
+
 #[pymethods]
 impl RustMount {
     /// Whether the filesystem is still mounted.
@@ -29,7 +41,7 @@ impl RustMount {
         let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         session
             .as_ref()
-            .is_some_and(|session| !session.guard.is_finished())
+            .is_some_and(|session| !session.is_finished())
     }
 
     /// Unmounts and waits for the session threads to finish.
@@ -42,7 +54,7 @@ impl RustMount {
         match session {
             // Unmounted from outside, for example with fusermount3 -u: only wait for the
             // session threads, since unmounting again fails.
-            Some(session) if session.guard.is_finished() => Ok(py.detach(|| session.join())?),
+            Some(session) if session.is_finished() => Ok(py.detach(|| session.join())?),
             Some(session) => Ok(py.detach(|| session.umount_and_join())?),
             None => Ok(()),
         }

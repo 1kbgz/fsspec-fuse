@@ -502,3 +502,12 @@ fn native_commit_failure_is_returned_without_reopening_or_retrying() {
     assert_eq!(opens.load(Ordering::SeqCst), 1);
     assert_eq!(commits.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn shutdown_state_is_set_when_the_filesystem_is_dropped() {
+    let (_dir, fuse) = tree();
+    let finished = fuse.finished.clone();
+    assert!(!finished.load(std::sync::atomic::Ordering::Acquire));
+    drop(fuse);
+    assert!(finished.load(std::sync::atomic::Ordering::Acquire));
+}

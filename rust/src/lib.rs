@@ -4,18 +4,40 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fsspec_rs::{FileInfo, FsError, FsFile, OpenMode, OpenOptions, SharedFileSystem};
-pub use fuser::BackgroundSession;
 use fuser::{
     BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
     Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, OpenAccMode, OpenFlags,
-    RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
+    Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
     ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
 };
+
+/// A background mount and its shutdown state.
+pub struct BackgroundSession {
+    session: fuser::BackgroundSession,
+    finished: Arc<AtomicBool>,
+}
+
+impl BackgroundSession {
+    /// Whether the filesystem has been dropped after session shutdown.
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Wait for session shutdown without unmounting.
+    pub fn join(self) -> io::Result<()> {
+        self.session.join()
+    }
+
+    /// Unmount and wait for session shutdown.
+    pub fn umount_and_join(self) -> io::Result<()> {
+        self.session.umount_and_join()
+    }
+}
 
 /// How long the kernel may cache attributes and lookups before asking again.
 const TTL: Duration = Duration::from_secs(1);
@@ -199,6 +221,13 @@ pub struct FsspecFuse {
     next_handle: AtomicU64,
     source_url: Option<String>,
     native_writes: bool,
+    finished: Arc<AtomicBool>,
+}
+
+impl Drop for FsspecFuse {
+    fn drop(&mut self) {
+        self.finished.store(true, Ordering::Release);
+    }
 }
 
 impl FsspecFuse {
@@ -218,6 +247,7 @@ impl FsspecFuse {
             next_handle: AtomicU64::new(1),
             source_url: None,
             native_writes: false,
+            finished: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -843,6 +873,7 @@ impl Filesystem for FsspecFuse {
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         if self.read_only {
@@ -867,6 +898,7 @@ impl Filesystem for FsspecFuse {
         name: &OsStr,
         _mode: u32,
         _umask: u32,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         if self.read_only {
@@ -906,6 +938,7 @@ impl Filesystem for FsspecFuse {
         newparent: INodeNo,
         newname: &OsStr,
         flags: RenameFlags,
+        _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
         if self.read_only {
@@ -965,7 +998,14 @@ impl Filesystem for FsspecFuse {
         reply.ok();
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         let result = if flags.acc_mode() == OpenAccMode::O_RDONLY {
             self.open_file(ino)
         } else if self.read_only {
@@ -1001,6 +1041,8 @@ impl Filesystem for FsspecFuse {
         _mode: u32,
         _umask: u32,
         _flags: i32,
+        _kill_suid_gid: bool,
+        _owner: Owner,
         reply: ReplyCreate,
     ) {
         if self.read_only {
@@ -1170,7 +1212,9 @@ pub fn spawn(
     config: &Config,
 ) -> io::Result<BackgroundSession> {
     let read_only = config.mount_options.contains(&MountOption::RO);
-    fuser::spawn_mount(fuse.read_only(read_only), mountpoint, config)
+    let finished = fuse.finished.clone();
+    let session = fuser::spawn_mount(fuse.read_only(read_only), mountpoint, config)?;
+    Ok(BackgroundSession { session, finished })
 }
 
 #[cfg(test)]
