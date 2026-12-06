@@ -103,7 +103,7 @@ jobs:
 
       - name: Test mounted native data views
         run: cargo test --manifest-path integration/native-data-view/Cargo.toml --test mount -- --ignored
-        if: matrix.name == 'ubuntu-24.04'
+        if: matrix.platform.name == 'ubuntu-24.04'
 
       - name: Build and test Pyodide wheel
         run: make test-pyodide
