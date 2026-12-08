@@ -6,8 +6,8 @@ publish = false
 
 [dependencies]
 fsspec_fuse = { path = "../../rust" }
-fsspec_rs = "0.4.1"
-fsspec_data = "0.11.0"
+fsspec_rs = "0.5.0"
+fsspec_data = "0.12.0"
 arrow = "60.1.0"
 fuser = "0.19"
 tempfile = "3"

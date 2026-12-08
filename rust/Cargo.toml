@@ -14,7 +14,7 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-fsspec_rs = "0.4.1"
+fsspec_rs = "0.5.0"
 fuser = "0.19"
 libc = "0.2"
 
