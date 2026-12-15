@@ -9,6 +9,6 @@ dest=$2
 wheel=$3
 fsspec_rs=$(mktemp -d)
 python -m pip download --quiet --no-deps --only-binary=:all: --python-version 3.11 \
-    --platform macosx_11_0_arm64 --dest "$fsspec_rs" 'fsspec-rs>=0.2.1,<0.3'
+    --platform macosx_11_0_arm64 --dest "$fsspec_rs" 'fsspec-rs>=0.6.0,<0.7'
 python -m zipfile -e "$fsspec_rs"/fsspec_rs-*.whl "$fsspec_rs"
 DYLD_LIBRARY_PATH="$fsspec_rs/fsspec_rs/lib" delocate-wheel --require-archs "$archs" --exclude libfsspec --exclude libfuse -w "$dest" -v "$wheel"
